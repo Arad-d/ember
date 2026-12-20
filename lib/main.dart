@@ -100,7 +100,7 @@ class _HomeState extends State<Home>
   List<Entry> get filtered => monthly
       .where(
         (e) =>
-            (filter == 'All' || e.type == filter.toLowerCase()) &&
+            (filter == 'All' || (filter == 'Balance fix' ? e.isBalanceFix : !e.isBalanceFix && e.type == filter.toLowerCase())) &&
             (accountFilter == 'All' ||
                 e.accountId == accountFilter ||
                 e.destinationId == accountFilter) &&
@@ -905,7 +905,7 @@ class _HomeState extends State<Home>
                 'Daily cash flow. Income ${displayMoney(totalOf(monthly, 'income'))} ${currencyLabel(selectedCurrency)}. Expenses ${displayMoney(totalOf(monthly, 'expense'))} ${currencyLabel(selectedCurrency)}.',
             hint: 'Move over a bar or tap a day to see its transactions.',
             child: FlowChart(
-              entries: monthly,
+              entries: monthly.where((e) => !e.isBalanceFix).toList(),
               month: monthStart,
               currency: selectedCurrency,
             ),
@@ -942,7 +942,7 @@ class _HomeState extends State<Home>
   );
   List<MapEntry<String, int>> get breakdown {
     final amounts = <String, int>{};
-    for (final e in monthly.where((e) => e.type == 'expense')) {
+    for (final e in monthly.where((e) => e.type == 'expense' && !e.isBalanceFix)) {
       amounts[e.category] = (amounts[e.category] ?? 0) + e.amount;
     }
     return amounts.entries.toList()..sort((a, b) => b.value.compareTo(a.value));
@@ -1047,12 +1047,13 @@ class _HomeState extends State<Home>
             if (page == 2)
               PopupMenuButton<String>(
                 tooltip: 'Account options',
-                onSelected: (_) => deleteAccount(a),
+                onSelected: (value) { if (value == 'delete') { deleteAccount(a); } else { editAccountBalance(a); } },
                 itemBuilder: (_) => [
                   PopupMenuItem(
                     value: 'delete',
                     child: Text('Delete empty account'),
                   ),
+                  PopupMenuItem(value: 'balance', child: Text('Edit balance')),
                 ],
               ),
           ],
@@ -1097,7 +1098,7 @@ class _HomeState extends State<Home>
                 borderRadius: BorderRadius.circular(12),
               ),
               child: Icon(
-                categoryIcon(e.category),
+                e.isBalanceFix ? Icons.tune : categoryIcon(e.category),
                 color: incoming ? palette.green : palette.rose,
                 size: 19,
               ),
@@ -1108,7 +1109,7 @@ class _HomeState extends State<Home>
                 crossAxisAlignment: CrossAxisAlignment.start,
                 children: [
                   Text(
-                    e.title,
+                    e.isBalanceFix ? 'Balance fix · ${accountName(e.accountId)}' : e.title,
                     style: TextStyle(fontSize: 14, fontWeight: FontWeight.w500),
                     overflow: TextOverflow.ellipsis,
                   ),
@@ -1192,7 +1193,7 @@ class _HomeState extends State<Home>
         spacing: 8,
         runSpacing: 8,
         children: [
-          ...['All', 'Expense', 'Income', 'Transfer'].map(
+          ...['All', 'Expense', 'Income', 'Transfer', 'Balance fix'].map(
             (v) => ChoiceChip(
               label: Text(v),
               selected: filter == v,
@@ -1571,6 +1572,36 @@ class _HomeState extends State<Home>
       await s.removeAccount(a.id);
     } catch (e) {
       if (mounted) message(cleanError(e));
+    }
+  }
+
+  Future<void> editAccountBalance(Account a) async {
+    final current = balance(a, s.entries);
+    final amount = TextEditingController(
+      text: a.currency == 'IRT' ? money(current) : (current / 100).toStringAsFixed(2),
+    );
+    try {
+      await formDialog(
+        'Edit balance',
+        'Set the current balance for ${a.name}. The difference will be logged as a balance fix.',
+        (_) => [
+          TextField(
+            controller: amount,
+            autofocus: true,
+            inputFormatters: [TomanAmountFormatter(() => a.currency, allowNegative: true)],
+            keyboardType: TextInputType.numberWithOptions(signed: true, decimal: true),
+            decoration: InputDecoration(labelText: 'New balance (${currencyLabel(a.currency)})'),
+          ),
+        ],
+        () async {
+          final target = parseCurrencyAmount(amount.text, a.currency);
+          if (target == null) throw Exception('Enter a valid balance.');
+          await s.fixBalance(a.id, target);
+        },
+        'Save balance fix',
+      );
+    } finally {
+      amount.dispose();
     }
   }
 
@@ -2590,10 +2621,10 @@ class _FlowChartState extends State<FlowChart> with PaletteState<FlowChart> {
       (entry) => calendarDayNumber(entry.date, calendarOf(context)) == day,
     );
     final income = dayEntries
-        .where((entry) => entry.type == 'income')
+        .where((entry) => entry.type == 'income' && !entry.isBalanceFix)
         .fold<int>(0, (sum, entry) => sum + entry.amount);
     final expense = dayEntries
-        .where((entry) => entry.type == 'expense')
+        .where((entry) => entry.type == 'expense' && !entry.isBalanceFix)
         .fold<int>(0, (sum, entry) => sum + entry.amount);
     if (income == 0 && expense == 0) return null;
 
@@ -2612,6 +2643,7 @@ class _FlowChartState extends State<FlowChart> with PaletteState<FlowChart> {
     final dailyIncome = <int, int>{};
     final dailyExpenses = <int, int>{};
     for (final entry in widget.entries) {
+      if (entry.isBalanceFix) continue;
       if (entry.type == 'income') {
         dailyIncome[calendarDayNumber(entry.date, calendarOf(context))] =
             (dailyIncome[calendarDayNumber(entry.date, calendarOf(context))] ??
@@ -2860,3 +2892,4 @@ class FlowPainter extends CustomPainter {
   @override
   bool shouldRepaint(covariant FlowPainter oldDelegate) => true;
 }
+

@@ -537,6 +537,31 @@ class LedgerStore extends ChangeNotifier {
       entries = [...entries, e];
     }
   });
+  Future<void> fixBalance(String accountId, int target) => _mutate(() async {
+    final account = accounts.firstWhere((a) => a.id == accountId);
+    if (target.abs() > 9000000000000) {
+      throw Exception('Enter a smaller balance.');
+    }
+    final delta = target - balance(account, entries);
+    if (delta == 0) throw Exception('The balance is already set to this amount.');
+    if (delta.abs() > 9000000000000) {
+      throw Exception('The adjustment is too large.');
+    }
+    final entry = Entry(
+      id: newId,
+      title: 'Balance fix · ${account.name}',
+      type: delta > 0 ? 'income' : 'expense',
+      category: 'Balance fix',
+      accountId: accountId,
+      amount: delta.abs(),
+      date: DateTime.now(),
+    );
+    if (connected) {
+      await _request('POST', 'entries', {...entry.toJson(), 'user_id': userId});
+    } else {
+      entries = [...entries, entry];
+    }
+  });
   Future<void> removeEntry(String id) => _mutate(() async {
     if (connected) {
       await _request('DELETE', 'entries?id=eq.$id&user_id=eq.$userId');
@@ -796,3 +821,4 @@ class LedgerStore extends ChangeNotifier {
     }
   });
 }
+
