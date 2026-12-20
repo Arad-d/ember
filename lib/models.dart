@@ -88,6 +88,7 @@ class Account {
 }
 
 class Entry {
+  bool get isBalanceFix => category == 'Balance fix';
   final String id, title, type, category, accountId;
   final String? destinationId;
   final int amount;
@@ -177,4 +178,5 @@ int balance(Account a, Iterable<Entry> entries) => entries.fold(
       (e.type == 'transfer' && e.destinationId == a.id ? e.amount : 0),
 );
 int totalOf(Iterable<Entry> entries, String type) =>
-    entries.where((e) => e.type == type).fold(0, (a, e) => a + e.amount);
+    entries.where((e) => e.type == type && !e.isBalanceFix).fold(0, (a, e) => a + e.amount);
+
