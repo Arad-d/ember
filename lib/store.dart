@@ -2,11 +2,13 @@ import 'dart:async';
 import 'dart:convert';
 import 'package:flutter/foundation.dart';
 import 'package:http/http.dart' as http;
+import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'package:uuid/uuid.dart';
 import 'browser_url.dart';
 import 'models.dart';
 import 'forecast.dart';
+import 'recurring.dart';
 import 'savings_goal.dart';
 
 class LedgerStore extends ChangeNotifier {
@@ -20,6 +22,7 @@ class LedgerStore extends ChangeNotifier {
   List<ExpenseReminder> expectedIncome = [];
   Map<String, PlanSettings> planSettings = {};
   List<SavingsGoal> savingsGoals = [];
+  List<RecurringTemplate> templates = [];
   bool savingsGoalsAvailable = true;
   bool remindersAvailable = true;
   String url = '', key = '', email = '', userId = '', access = '', refresh = '';
@@ -50,6 +53,7 @@ class LedgerStore extends ChangeNotifier {
     } else {
       loadDemo();
     }
+    await syncTemplates();
     timer = Timer.periodic(const Duration(seconds: 20), (_) {
       if (connected && !busy) reload();
     });
@@ -57,6 +61,7 @@ class LedgerStore extends ChangeNotifier {
 
   void loadDemo() {
     expectedIncome = [];
+    templates = [];
     savingsGoals = [];
     savingsGoalsAvailable = true;
     planSettings = {};
@@ -229,6 +234,7 @@ class LedgerStore extends ChangeNotifier {
       'reminders': reminders.map((r) => r.toJson()).toList(),
       'expected_income': expectedIncome.map((r) => r.toJson()).toList(),
       'savings_goals': savingsGoals.map((g) => g.toJson()).toList(),
+      'templates': templates.map((t) => t.toJson()).toList(),
       'plan_settings': planSettings.entries
           .map((e) => {'currency': e.key, ...e.value.toJson()})
           .toList(),
@@ -351,6 +357,7 @@ class LedgerStore extends ChangeNotifier {
     key = k;
     await prefs.setString('url', url);
     await prefs.setString('key', key);
+    if (connected) await syncTemplates();
   }
 
   Future<Map<String, dynamic>> _auth(
@@ -390,10 +397,12 @@ class LedgerStore extends ChangeNotifier {
     entries = [];
     reminders = [];
     expectedIncome = [];
+    templates = [];
     savingsGoals = [];
     savingsGoalsAvailable = true;
     planSettings = {};
     await reload();
+    await syncTemplates();
     notifyListeners();
   }
 
@@ -429,7 +438,16 @@ class LedgerStore extends ChangeNotifier {
     await prefs.setString('session', jsonEncode(j));
   }
 
-  Future<dynamic> _request(String method, String path, [Object? body]) async {
+  /// Names the recurring migration when its tables or functions are missing.
+  static const recurringMigration =
+      'Recurring items need the migration supabase/migrations/20270101120000_recurring_templates.sql. Run it in Supabase, then try again.';
+
+  Future<dynamic> _request(
+    String method,
+    String path, [
+    Object? body,
+    String? migration,
+  ]) async {
     await _refresh();
     final r = http.Request(method, Uri.parse('$url/rest/v1/$path'));
     r.headers.addAll({
@@ -448,9 +466,15 @@ class LedgerStore extends ChangeNotifier {
       if (response.statusCode == 401) {
         throw Exception('Your session expired. Sign out and sign in again.');
       }
-      if (response.statusCode == 404) {
+      final missingSetup =
+          response.statusCode == 404 ||
+          (migration != null &&
+              (response.body.contains('PGRST202') ||
+                  response.body.contains('42P01')));
+      if (missingSetup) {
         throw Exception(
-          'Database setup is missing. Run the included schema.sql in Supabase.',
+          migration ??
+              'Database setup is missing. Run the included schema.sql in Supabase.',
         );
       }
       throw Exception(
@@ -584,6 +608,9 @@ class LedgerStore extends ChangeNotifier {
     if (entries.any((e) => e.accountId == id || e.destinationId == id)) {
       throw Exception('This account has transactions. Remove those first.');
     }
+    if (templates.any((t) => t.accountId == id)) {
+      throw Exception('This account is used by a recurring item. Remove it first.');
+    }
     if (connected) {
       await _request('DELETE', 'accounts?id=eq.$id&user_id=eq.$userId');
     } else {
@@ -604,6 +631,9 @@ class LedgerStore extends ChangeNotifier {
         .toList();
     expectedIncome = (j['expected_income'] as List? ?? [])
         .map((r) => ExpenseReminder.fromJson(r))
+        .toList();
+    templates = (j['templates'] as List? ?? [])
+        .map((t) => RecurringTemplate.fromJson(t))
         .toList();
     planSettings = {
       for (final r in (j['plan_settings'] as List? ?? []))
@@ -745,6 +775,170 @@ class LedgerStore extends ChangeNotifier {
           .toList();
     }
   });
+
+  Future<void> saveTemplate(RecurringTemplate t) => _mutate(() async {
+    if (t.title.trim().isEmpty ||
+        t.title.length > 120 ||
+        t.amount <= 0 ||
+        t.amount > 9000000000000 ||
+        !['bill', 'income'].contains(t.kind) ||
+        t.dayOfMonth < 1 ||
+        t.dayOfMonth > 31 ||
+        !accounts.any((a) => a.id == t.accountId)) {
+      throw Exception('Enter a name, positive amount, day from 1 to 31, and account.');
+    }
+    // The form never carries skipped dates; keep the ones already stored.
+    final saved = t.withSkipped(
+      templates.where((x) => x.id == t.id).firstOrNull?.skipped ?? const [],
+    );
+    if (connected) {
+      await _request('POST', 'rpc/save_recurring_template', {
+        'payload': saved.toJson(),
+      }, recurringMigration);
+    }
+    templates = [...templates.where((x) => x.id != t.id), saved];
+    // Rebuild future unpaid rows so an edited amount or day takes effect.
+    await _dropFuture(t.id);
+    if (saved.active) await _addMissing([saved]);
+  });
+
+  /// Skips one due date of a template: records it and removes its unpaid row.
+  Future<void> skipOccurrence(String templateId, DateTime due) => _mutate(() async {
+    final t = templates.where((x) => x.id == templateId).firstOrNull;
+    if (t == null) throw Exception('Recurring item not found.');
+    final day = DateTime(due.year, due.month, due.day);
+    final id = occurrenceId(templateId, day);
+    final row =
+        reminders.where((r) => r.id == id).firstOrNull ??
+        expectedIncome.where((r) => r.id == id).firstOrNull;
+    if (row?.paid == true) throw Exception('Paid items cannot be skipped.');
+    final skipped = [...t.skipped.where((s) => s != day), day];
+    if (connected) {
+      await _request(
+        'PATCH',
+        'recurring_templates?id=eq.$templateId&user_id=eq.$userId',
+        {
+          'skipped': [
+            for (final s in skipped) DateFormat('yyyy-MM-dd').format(s),
+          ],
+        },
+        recurringMigration,
+      );
+      if (row != null) {
+        final table = t.kind == 'income' ? 'expected_income' : 'expense_reminders';
+        await _request(
+          'DELETE',
+          '$table?id=eq.$id&user_id=eq.$userId&paid_date=is.null',
+        );
+      }
+    }
+    templates = templates
+        .map((x) => x.id == templateId ? x.withSkipped(skipped) : x)
+        .toList();
+    reminders = reminders.where((r) => r.id != id).toList();
+    expectedIncome = expectedIncome.where((r) => r.id != id).toList();
+  });
+
+  Future<void> stopTemplate(String id) => _mutate(() async {
+    if (!templates.any((t) => t.id == id)) {
+      throw Exception('Recurring item not found.');
+    }
+    await _dropFuture(id);
+    if (connected) {
+      await _request(
+        'PATCH',
+        'recurring_templates?id=eq.$id&user_id=eq.$userId',
+        {'active': false},
+        recurringMigration,
+      );
+    }
+    templates = templates
+        .map(
+          (t) => t.id == id
+              ? RecurringTemplate.fromJson({...t.toJson(), 'active': false})
+              : t,
+        )
+        .toList();
+  });
+
+  /// Deletes a stopped item. Its paid and overdue rows stay in the plan.
+  Future<void> removeTemplate(String id) => _mutate(() async {
+    final t = templates.where((x) => x.id == id).firstOrNull;
+    if (t == null) throw Exception('Recurring item not found.');
+    if (t.active) throw Exception('Stop this recurring item before deleting it.');
+    if (connected) {
+      await _request(
+        'DELETE',
+        'recurring_templates?id=eq.$id&user_id=eq.$userId',
+        null,
+        recurringMigration,
+      );
+    }
+    templates = templates.where((x) => x.id != id).toList();
+  });
+
+  /// Adds the missing occurrences of active templates. Runs on open.
+  Future<void> syncTemplates() async {
+    if (!templates.any((t) => t.active)) return;
+    try {
+      await _mutate(() => _addMissing(templates));
+    } catch (_) {
+      syncError = 'Couldn’t add recurring items. Check your connection or database setup.';
+      notifyListeners();
+    }
+  }
+
+  Future<void> _addMissing(Iterable<RecurringTemplate> list) async {
+    final now = DateTime.now();
+    for (final t in list.where((t) => t.active)) {
+      final income = t.kind == 'income';
+      for (final r in occurrences(t, now)) {
+        final stored = income ? expectedIncome : reminders;
+        if (stored.any((item) => item.id == r.id)) continue;
+        if (connected) {
+          await _request(
+            'POST',
+            income ? 'rpc/save_expected_income' : 'rpc/save_expense_reminder',
+            {'payload': r.toJson()},
+          );
+        } else if (income) {
+          expectedIncome = [...expectedIncome, r];
+        } else {
+          reminders = [...reminders, r];
+        }
+      }
+    }
+  }
+
+  /// Removes a template's unpaid rows dated today or later.
+  Future<void> _dropFuture(String templateId) async {
+    final today = calendarDay(DateTime.now());
+    bool ours(ExpenseReminder r) =>
+        !r.paid &&
+        !r.dueDate.isBefore(today) &&
+        r.id == occurrenceId(templateId, r.dueDate);
+    final billIds = reminders.where(ours).map((r) => r.id).toList();
+    final incomeIds = expectedIncome.where(ours).map((r) => r.id).toList();
+    if (connected) {
+      if (billIds.isNotEmpty) {
+        await _request(
+          'DELETE',
+          'expense_reminders?id=in.(${billIds.join(',')})&user_id=eq.$userId&paid_date=is.null',
+        );
+      }
+      if (incomeIds.isNotEmpty) {
+        await _request(
+          'DELETE',
+          'expected_income?id=in.(${incomeIds.join(',')})&user_id=eq.$userId&paid_date=is.null',
+        );
+      }
+    }
+    // Local lists too, so _addMissing can recreate rows in the same action.
+    reminders = reminders.where((r) => !billIds.contains(r.id)).toList();
+    expectedIncome = expectedIncome
+        .where((r) => !incomeIds.contains(r.id))
+        .toList();
+  }
 
   Future<void> saveReminder(ExpenseReminder r) => _mutate(() async {
     if (!remindersAvailable) {

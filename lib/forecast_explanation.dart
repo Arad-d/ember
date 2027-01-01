@@ -18,6 +18,7 @@ class ForecastExplanation extends StatelessWidget {
     required this.accounts,
     required this.bills,
     required this.income,
+    required this.generated,
     required this.stale,
   });
   final CashForecast forecast;
@@ -25,6 +26,8 @@ class ForecastExplanation extends StatelessWidget {
   final String currency;
   final List<Account> accounts;
   final List<ExpenseReminder> bills, income;
+  // Ids of rows a recurring template generated; they are not editable here.
+  final Set<String> generated;
   final bool stale;
   String money(int n) => '${currencyMoney(n, currency)} $currency';
 
@@ -181,7 +184,9 @@ class ForecastExplanation extends StatelessWidget {
                         calendarDay(bill.dueDate).isBefore(f.today);
                     return ListTile(
                       contentPadding: EdgeInsets.zero,
-                      onTap: () => action(e.kind, e.id),
+                      onTap: generated.contains(e.id)
+                          ? null
+                          : () => action(e.kind, e.id),
                       title: Text(e.title),
                       subtitle: Text(
                         '${e.kind == 'bill'
@@ -191,12 +196,14 @@ class ForecastExplanation extends StatelessWidget {
                             : 'Recorded transaction'} · ${account?.name ?? 'Account'}${overdue ? '\nDue ${date(bill.dueDate)} · reserved today' : ''}\n${e.amount > 0 ? '+' : ''}${money(e.amount)}\nBalance after: ${money(e.after)}',
                         style: const TextStyle(fontSize: 14, height: 1.5),
                       ),
-                      trailing: Icon(
-                        e.kind == 'entry'
-                            ? Icons.chevron_right
-                            : Icons.edit_outlined,
-                        size: 20,
-                      ),
+                      trailing: generated.contains(e.id)
+                          ? null
+                          : Icon(
+                              e.kind == 'entry'
+                                  ? Icons.chevron_right
+                                  : Icons.edit_outlined,
+                              size: 20,
+                            ),
                     );
                   }),
                   const SizedBox(height: 10),
@@ -257,8 +264,12 @@ class ForecastExplanation extends StatelessWidget {
                         '${money(i.amount)} · expected ${date(i.dueDate)}',
                         style: const TextStyle(fontSize: 14),
                       ),
-                      trailing: const Icon(Icons.edit_outlined, size: 20),
-                      onTap: () => action('income', i.id),
+                      trailing: generated.contains(i.id)
+                          ? null
+                          : const Icon(Icons.edit_outlined, size: 20),
+                      onTap: generated.contains(i.id)
+                          ? null
+                          : () => action('income', i.id),
                     ),
                   ),
                 ],

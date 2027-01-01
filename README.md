@@ -88,7 +88,7 @@ Tests cover currency calculations, forecasts and explanations, calendar escaping
 
 ## Current capabilities
 
-Ember does not connect to banks or process payments. Recording a bill as paid creates an expense entry. Recurring transactions, email alerts, and push notifications are not currently included. Imported calendar events are copies and do not update automatically. Dates and monthly summaries can use Gregorian or Solar Hijri (Shamsi), with English month names and digits.
+Ember does not connect to banks or process payments. Recording a bill as paid creates an expense entry. Recurring bills and income are included and need the recurring migration in SETUP.md. Email alerts and push notifications are not currently included. Imported calendar events are copies and do not update automatically. Dates and monthly summaries can use Gregorian or Solar Hijri (Shamsi), with English month names and digits.
 
 Web is the validated target. iOS and macOS scaffolding is included; native builds and signing are not validated. See the [security policy](SECURITY.md) before configuring a backend.
 

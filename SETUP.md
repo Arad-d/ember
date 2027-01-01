@@ -90,4 +90,6 @@ In Settings, choose Dark or Light (pistachio and vanilla), and Gregorian or Sola
 
 After the account currencies, reminders, and cash-flow plan updates, run the two `savings_goals` and `savings_goal_account_lock` files in `supabase/migrations/`, in filename order. Goals use owner-scoped access and one savings account per goal. The second update uses advisory locks without granting account-edit permissions. `supabase/tests/savings_goals.sql` checks ownership and guarded links using temporary records and rolls back all changes.
 
+After the savings goal migrations, run `supabase/migrations/20270101120000_recurring_templates.sql`. It adds recurring bills and income, and their save, skip, and stop functions. If it is missing, saving, skipping, or stopping a recurring item shows a message naming this file.
+
 Goal progress follows actual account balances through today. Contribution previews do not record transfers. Missing database setup leaves the rest of the ledger available.

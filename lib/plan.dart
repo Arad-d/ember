@@ -1,6 +1,8 @@
 import 'preferences.dart';
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'models.dart';
+import 'recurring.dart';
 import 'amount_input.dart';
 import 'store.dart';
 import 'forecast.dart';
@@ -8,6 +10,65 @@ import 'forecast_explanation.dart';
 import 'what_if.dart';
 import 'what_if_page.dart';
 import 'savings_goals_view.dart';
+
+/// Confirms, then stops the template. Shared by the Plan tab and the bill card.
+Future<void> confirmStopRecurring(
+  BuildContext context,
+  LedgerStore s,
+  RecurringTemplate t,
+) async {
+  final stop =
+      await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Stop ${t.title}?'),
+          content: Text(
+            'No new items will be added. Unpaid items from this entry dated today or later are removed. Paid and overdue items stay.',
+          ),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Stop'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+  if (stop) await s.stopTemplate(t.id);
+}
+
+/// Confirms, then skips one generated date. Shared by the Plan tab and the bill card.
+Future<void> confirmSkipOccurrence(
+  BuildContext context,
+  LedgerStore s,
+  RecurringTemplate t,
+  DateTime dueDate,
+) async {
+  final skip =
+      await showDialog<bool>(
+        context: context,
+        builder: (ctx) => AlertDialog(
+          title: Text('Skip ${t.title} on ${displayDate(context, dueDate)}?'),
+          content: Text('Only this date is removed. The series continues.'),
+          actions: [
+            TextButton(
+              onPressed: () => Navigator.pop(ctx, false),
+              child: Text('Cancel'),
+            ),
+            FilledButton(
+              onPressed: () => Navigator.pop(ctx, true),
+              child: Text('Skip'),
+            ),
+          ],
+        ),
+      ) ??
+      false;
+  if (skip) await s.skipOccurrence(t.id, dueDate);
+}
 
 class PlanView extends StatefulWidget {
   const PlanView({
@@ -171,6 +232,11 @@ class ForecastSummary extends StatelessWidget {
 class _PlanViewState extends State<PlanView> {
   LedgerStore get s => widget.store;
   Future<void> explain(DateTime day) async {
+    // Generated rows are managed through their template, so the sheet may not edit them.
+    final generated = {
+      for (final i in [...s.reminders, ...s.expectedIncome])
+        if (generatorOf(i) != null) i.id,
+    };
     final result = await showModalBottomSheet<ForecastExplanationAction>(
       context: context,
       isScrollControlled: true,
@@ -188,6 +254,7 @@ class _PlanViewState extends State<PlanView> {
           accounts: s.accounts,
           bills: s.reminders,
           income: s.expectedIncome,
+          generated: generated,
           stale: s.syncError != null,
         ),
       ),
@@ -198,12 +265,15 @@ class _PlanViewState extends State<PlanView> {
         final item = s.reminders
             .where((i) => i.id == result.id && !i.paid)
             .firstOrNull;
-        if (item != null) await widget.editBill(item);
+        // Generated rows are managed through their recurring template.
+        if (item != null && generatorOf(item) == null) {
+          await widget.editBill(item);
+        }
       case 'income':
         final item = s.expectedIncome
             .where((i) => i.id == result.id && !i.paid)
             .firstOrNull;
-        if (item != null) await incomeForm(item);
+        if (item != null && generatorOf(item) == null) await incomeForm(item);
       case 'entry':
         final item = s.entries.where((i) => i.id == result.id).firstOrNull;
         if (item != null) await widget.openEntry(item);
@@ -422,6 +492,212 @@ class _PlanViewState extends State<PlanView> {
     );
   }
 
+  List<RecurringTemplate> get recurringItems =>
+      s.templates
+          .where(
+            (t) => s.accounts.any(
+              (a) => a.id == t.accountId && a.currency == widget.currency,
+            ),
+          )
+          .toList()
+        ..sort((a, b) {
+          if (a.active != b.active) return a.active ? -1 : 1;
+          return a.title.compareTo(b.title);
+        });
+
+  Future<void> recurringForm([RecurringTemplate? item]) async {
+    final accounts = s.accounts
+        .where((a) => a.currency == widget.currency)
+        .toList();
+    if (accounts.isEmpty) {
+      ScaffoldMessenger.of(context).showSnackBar(
+        SnackBar(content: Text('Add an account in this currency first.')),
+      );
+      return;
+    }
+    var account = item?.accountId ?? accounts.first.id;
+    var kind = item?.kind ?? 'bill';
+    var category = item?.category ?? 'Bills';
+    var date = item?.startDate ?? DateTime.now();
+    final title = TextEditingController(text: item?.title ?? '');
+    final amount = TextEditingController(
+      text: item == null ? '' : currencyMoney(item.amount, widget.currency),
+    );
+    final day = TextEditingController(
+      text: '${item?.dayOfMonth ?? DateTime.now().day}',
+    );
+    final id = item?.id ?? s.newId;
+    await dialog(
+      item == null ? 'Add recurring' : 'Edit recurring',
+      (set) => [
+        Text(
+          'Set it up once. The app adds it to your plan when you open it.',
+        ),
+        SizedBox(height: 16),
+        TextField(
+          controller: title,
+          maxLength: 120,
+          decoration: InputDecoration(labelText: 'Name', hintText: 'Rent'),
+        ),
+        SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          initialValue: kind,
+          isExpanded: true,
+          decoration: InputDecoration(labelText: 'Kind'),
+          items: [
+            DropdownMenuItem(value: 'bill', child: Text('Bill')),
+            DropdownMenuItem(value: 'income', child: Text('Income')),
+          ],
+          onChanged: (v) => set(() {
+            kind = v!;
+            category = kind == 'income' ? incomeCategories.first : 'Bills';
+          }),
+        ),
+        SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          key: ValueKey(kind),
+          initialValue: category,
+          isExpanded: true,
+          decoration: InputDecoration(labelText: 'Category'),
+          items: (kind == 'income' ? incomeCategories : categories)
+              .map((c) => DropdownMenuItem(value: c, child: Text(c)))
+              .toList(),
+          onChanged: (v) => set(() => category = v!),
+        ),
+        SizedBox(height: 12),
+        DropdownButtonFormField<String>(
+          initialValue: account,
+          isExpanded: true,
+          decoration: InputDecoration(
+            labelText: kind == 'income' ? 'Into account' : 'Pay from',
+          ),
+          items: accounts
+              .map((a) => DropdownMenuItem(value: a.id, child: Text(a.name)))
+              .toList(),
+          onChanged: (v) => set(() => account = v!),
+        ),
+        SizedBox(height: 12),
+        TextField(
+          controller: amount,
+          inputFormatters: [TomanAmountFormatter(() => widget.currency)],
+          keyboardType: TextInputType.numberWithOptions(decimal: true),
+          decoration: InputDecoration(labelText: 'Amount (${widget.currency})'),
+        ),
+        SizedBox(height: 12),
+        TextField(
+          controller: day,
+          keyboardType: TextInputType.number,
+          inputFormatters: [FilteringTextInputFormatter.digitsOnly],
+          decoration: InputDecoration(labelText: 'Day of month (1–31)'),
+        ),
+        SizedBox(height: 12),
+        OutlinedButton(
+          onPressed: () async {
+            final d = await pickAppDate(
+              context: context,
+              initialDate: date,
+              firstDate: DateTime(2000),
+              lastDate: DateTime(2100),
+            );
+            if (d != null) set(() => date = d);
+          },
+          child: Text('Starts ${displayDate(context, date, year: true)}'),
+        ),
+      ],
+      () async {
+        final value = parseCurrencyAmount(amount.text, widget.currency);
+        final dayValue = int.tryParse(day.text);
+        if (title.text.trim().isEmpty) throw Exception('Enter a name.');
+        if (value == null || value <= 0) {
+          throw Exception('Enter a positive amount.');
+        }
+        if (dayValue == null || dayValue < 1 || dayValue > 31) {
+          throw Exception('Enter a day of month from 1 to 31.');
+        }
+        await s.saveTemplate(
+          RecurringTemplate(
+            id: id,
+            title: title.text.trim(),
+            category: category,
+            accountId: account,
+            amount: value,
+            kind: kind,
+            dayOfMonth: dayValue,
+            startDate: date,
+            active: item?.active ?? true,
+          ),
+        );
+      },
+    );
+  }
+
+  Future<void> skipIncome(ExpenseReminder i) async {
+    final t = generatorOf(i);
+    if (t == null) return;
+    try {
+      await confirmSkipOccurrence(context, s, t, i.dueDate);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+        );
+      }
+    }
+  }
+
+  /// Deletes a stopped item after confirming. Its paid and overdue rows stay.
+  Future<void> removeRecurring(RecurringTemplate t) async {
+    final delete =
+        await showDialog<bool>(
+          context: context,
+          builder: (ctx) => AlertDialog(
+            title: Text('Delete ${t.title}?'),
+            content: Text(
+              'This removes the stopped item. Paid and overdue items stay.',
+            ),
+            actions: [
+              TextButton(
+                onPressed: () => Navigator.pop(ctx, false),
+                child: Text('Cancel'),
+              ),
+              FilledButton(
+                onPressed: () => Navigator.pop(ctx, true),
+                child: Text('Delete'),
+              ),
+            ],
+          ),
+        ) ??
+        false;
+    if (!delete) return;
+    try {
+      await s.removeTemplate(t.id);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+        );
+      }
+    }
+  }
+
+  Future<void> stopRecurring(RecurringTemplate t) async {
+    try {
+      await confirmStopRecurring(context, s, t);
+    } catch (e) {
+      if (mounted) {
+        ScaffoldMessenger.of(context).showSnackBar(
+          SnackBar(content: Text(e.toString().replaceFirst('Exception: ', ''))),
+        );
+      }
+    }
+  }
+
+  /// The recurring template that generated this row, if any. Sync adds
+  /// generated rows back, so Remove and Edit would not stick.
+  RecurringTemplate? generatorOf(ExpenseReminder i) => s.templates
+      .where((t) => occurrenceId(t.id, i.dueDate) == i.id)
+      .firstOrNull;
+
   Future<void> incomeAction(ExpenseReminder i, String action) async {
     if (action == 'edit') {
       await incomeForm(i);
@@ -433,7 +709,7 @@ class _PlanViewState extends State<PlanView> {
       (set) => [
         Text(
           action == 'receive'
-              ? '${i.title} · ${money(i.amount)}\nCreates one income transaction. If you already entered it in Activity, cancel and delete this plan instead.'
+              ? '${i.title} · ${money(i.amount)}\nCreates one income transaction. ${generatorOf(i) == null ? 'If you already entered it in Activity, cancel and delete this plan instead.' : 'If you already entered it in Activity, use Skip this one instead so it is not counted twice.'}'
               : 'Remove ${i.title} from your plan?',
         ),
         if (action == 'receive')
@@ -499,6 +775,11 @@ class _PlanViewState extends State<PlanView> {
               onPressed: widget.addBill,
               icon: Icon(Icons.add),
               label: Text('Add bill'),
+            ),
+            OutlinedButton.icon(
+              onPressed: () => recurringForm(),
+              icon: Icon(Icons.repeat),
+              label: Text('Add recurring'),
             ),
             OutlinedButton.icon(
               onPressed: () => Navigator.of(context).push(
@@ -610,6 +891,7 @@ class _PlanViewState extends State<PlanView> {
           ),
         ...pending.map(
           (i) => ListTile(
+            key: ValueKey('income-${i.id}'),
             contentPadding: EdgeInsets.zero,
             title: Text(i.title),
             subtitle: Text(
@@ -618,12 +900,69 @@ class _PlanViewState extends State<PlanView> {
             ),
             trailing: PopupMenuButton<String>(
               tooltip: 'Income actions',
-              onSelected: (a) => incomeAction(i, a),
-              itemBuilder: (_) => [
-                PopupMenuItem(value: 'receive', child: Text('Record received')),
-                PopupMenuItem(value: 'edit', child: Text('Edit')),
-                PopupMenuItem(value: 'delete', child: Text('Delete')),
-              ],
+              onSelected: (a) => switch (a) {
+                'stop' => stopRecurring(generatorOf(i)!),
+                'skip' => skipIncome(i),
+                _ => incomeAction(i, a),
+              },
+              itemBuilder: (_) {
+                final gen = generatorOf(i);
+                return [
+                  PopupMenuItem(
+                    value: 'receive',
+                    child: Text('Record received'),
+                  ),
+                  if (gen == null) ...[
+                    PopupMenuItem(value: 'edit', child: Text('Edit')),
+                    PopupMenuItem(value: 'delete', child: Text('Delete')),
+                  ],
+                  if (gen != null)
+                    PopupMenuItem(value: 'skip', child: Text('Skip this one')),
+                  if (gen != null && gen.active)
+                    PopupMenuItem(value: 'stop', child: Text('Stop recurring')),
+                ];
+              },
+            ),
+          ),
+        ),
+        SizedBox(height: 24),
+        Text('Recurring', style: TextStyle(fontSize: 20)),
+        SizedBox(height: 8),
+        Text(
+          'Items are added when you open the app, so open it at least once a month.',
+          style: TextStyle(fontSize: 14, color: EmberPalette.of(context).muted),
+        ),
+        if (recurringItems.isEmpty)
+          Padding(
+            padding: EdgeInsets.only(top: 8),
+            child: Text(
+              'No recurring bills or income yet.',
+              style: TextStyle(fontSize: 14),
+            ),
+          ),
+        ...recurringItems.map(
+          (t) => ListTile(
+            key: ValueKey('recurring-${t.id}'),
+            contentPadding: EdgeInsets.zero,
+            isThreeLine: true,
+            title: Text(t.title),
+            subtitle: Text(
+              '${t.kind == 'income' ? 'Income' : 'Bill'} · ${money(t.amount)} · Day ${t.dayOfMonth}\n${s.accounts.where((a) => a.id == t.accountId).firstOrNull?.name ?? 'Account'} · ${t.active ? 'Active' : 'Stopped'}',
+              style: TextStyle(fontSize: 14),
+            ),
+            trailing: PopupMenuButton<String>(
+              tooltip: 'Recurring actions',
+              onSelected: (a) => switch (a) {
+                'edit' => recurringForm(t),
+                'stop' => stopRecurring(t),
+                _ => removeRecurring(t),
+              },
+              itemBuilder: (_) => t.active
+                  ? [
+                      PopupMenuItem(value: 'edit', child: Text('Edit')),
+                      PopupMenuItem(value: 'stop', child: Text('Stop')),
+                    ]
+                  : [PopupMenuItem(value: 'delete', child: Text('Delete'))],
             ),
           ),
         ),
