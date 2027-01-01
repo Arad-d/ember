@@ -5,6 +5,7 @@ import 'package:flutter/material.dart';
 import 'package:intl/intl.dart';
 import 'package:shared_preferences/shared_preferences.dart';
 import 'models.dart';
+import 'recurring.dart';
 import 'amount_input.dart';
 import 'store.dart';
 import 'plan.dart';
@@ -1997,6 +1998,10 @@ class _HomeState extends State<Home>
           ),
         ...items.map((r) {
           final days = r.daysUntil(DateTime.now());
+          // Generated rows come back on sync, so only Stop is offered.
+          final gen = s.templates
+              .where((t) => occurrenceId(t.id, r.dueDate) == r.id)
+              .firstOrNull;
           final status = r.paid
               ? 'Paid ${displayDate(context, r.paidDate!, year: true)}'
               : days < 0
@@ -2007,6 +2012,7 @@ class _HomeState extends State<Home>
               ? 'Due tomorrow'
               : 'Due in $days days';
           return Container(
+            key: ValueKey('bill-${r.id}'),
             margin: EdgeInsets.only(bottom: 14),
             padding: EdgeInsets.all(22),
             decoration: BoxDecoration(
@@ -2053,70 +2059,103 @@ class _HomeState extends State<Home>
                         ],
                       ),
                     ),
-                    PopupMenuButton<String>(
-                      tooltip: 'Reminder options',
-                      onSelected: (action) async {
-                        if (action == 'calendar') {
-                          await calendarForm(r);
-                          return;
-                        }
-                        if (action == 'edit') {
-                          await reminderForm(r);
-                          return;
-                        }
-                        if (action == 'postpone') {
-                          final date = await pickAppDate(
-                            context: context,
-                            initialDate: DateTime.now().add(Duration(days: 1)),
-                            firstDate: DateTime.now(),
-                            lastDate: DateTime(2100),
-                          );
-                          if (date != null) {
+                    if (gen == null || !r.paid || gen.active)
+                      PopupMenuButton<String>(
+                        tooltip: 'Reminder options',
+                        onSelected: (action) async {
+                          if (action == 'skip') {
                             try {
-                              await s.saveReminder(
-                                ExpenseReminder.fromJson({
-                                  ...r.toJson(),
-                                  'due_date': date.toIso8601String(),
-                                }),
+                              await confirmSkipOccurrence(
+                                context,
+                                s,
+                                gen!,
+                                r.dueDate,
                               );
                             } catch (e) {
                               if (mounted) message(cleanError(e));
                             }
+                            return;
                           }
-                          return;
-                        }
-                        if (await confirm(
-                          'Delete reminder?',
-                          r.paid
-                              ? 'The recorded expense will stay in your transactions.'
-                              : 'This removes the reminder without recording an expense.',
-                        )) {
-                          try {
-                            await s.removeReminder(r.id);
-                          } catch (e) {
-                            if (mounted) message(cleanError(e));
+                          if (action == 'stop') {
+                            try {
+                              await confirmStopRecurring(context, s, gen!);
+                            } catch (e) {
+                              if (mounted) message(cleanError(e));
+                            }
+                            return;
                           }
-                        }
-                      },
-                      itemBuilder: (_) => [
-                        if (!r.paid)
-                          PopupMenuItem(
-                            value: 'calendar',
-                            child: Text('Add to calendar'),
-                          ),
-                        if (!r.paid)
-                          PopupMenuItem(value: 'edit', child: Text('Edit')),
-                        if (!r.paid)
-                          PopupMenuItem(
-                            value: 'postpone',
-                            child: Text('Postpone'),
-                          ),
-                        PopupMenuItem(
-                          value: 'delete',
-                          child: Text('Delete reminder'),
-                        ),
-                      ],
-                    ),
+                          if (action == 'calendar') {
+                            await calendarForm(r);
+                            return;
+                          }
+                          if (action == 'edit') {
+                            await reminderForm(r);
+                            return;
+                          }
+                          if (action == 'postpone') {
+                            final date = await pickAppDate(
+                              context: context,
+                              initialDate: DateTime.now().add(Duration(days: 1)),
+                              firstDate: DateTime.now(),
+                              lastDate: DateTime(2100),
+                            );
+                            if (date != null) {
+                              try {
+                                await s.saveReminder(
+                                  ExpenseReminder.fromJson({
+                                    ...r.toJson(),
+                                    'due_date': date.toIso8601String(),
+                                  }),
+                                );
+                              } catch (e) {
+                                if (mounted) message(cleanError(e));
+                              }
+                            }
+                            return;
+                          }
+                          if (await confirm(
+                            'Delete reminder?',
+                            r.paid
+                                ? 'The recorded expense will stay in your transactions.'
+                                : 'This removes the reminder without recording an expense.',
+                          )) {
+                            try {
+                              await s.removeReminder(r.id);
+                            } catch (e) {
+                              if (mounted) message(cleanError(e));
+                            }
+                          }
+                        },
+                        itemBuilder: (_) => [
+                          if (!r.paid && gen == null)
+                            PopupMenuItem(
+                              value: 'calendar',
+                              child: Text('Add to calendar'),
+                            ),
+                          if (!r.paid && gen == null)
+                            PopupMenuItem(value: 'edit', child: Text('Edit')),
+                          if (!r.paid && gen == null)
+                            PopupMenuItem(
+                              value: 'postpone',
+                              child: Text('Postpone'),
+                            ),
+                          if (gen == null)
+                            PopupMenuItem(
+                              value: 'delete',
+                              child: Text('Delete reminder'),
+                            ),
+                          if (gen != null && !r.paid)
+                            PopupMenuItem(
+                              value: 'skip',
+                              child: Text('Skip this one'),
+                            ),
+                          if (gen != null && gen.active)
+                            PopupMenuItem(
+                              value: 'stop',
+                              child: Text('Stop recurring'),
+                            ),
+                        ],
+                      ),
                   ],
                 ),
                 SizedBox(height: 22),
@@ -2163,11 +2202,12 @@ class _HomeState extends State<Home>
                           icon: Icon(Icons.check, size: 18),
                           label: Text('Mark as paid'),
                         ),
-                        OutlinedButton.icon(
-                          onPressed: () => calendarForm(r),
-                          icon: Icon(Icons.event_available_outlined, size: 18),
-                          label: Text('Add to calendar'),
-                        ),
+                        if (gen == null)
+                          OutlinedButton.icon(
+                            onPressed: () => calendarForm(r),
+                            icon: Icon(Icons.event_available_outlined, size: 18),
+                            label: Text('Add to calendar'),
+                          ),
                       ],
                     ),
                   ),
